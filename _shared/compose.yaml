@@ -1,0 +1,28 @@
+# Shared tracing for every lab: Jaeger v2, in-memory, one container. Started by the runner as project labs-shared.
+# Labs reach it as jaeger:4317 (OTLP gRPC) or jaeger:4318 (OTLP HTTP) on the labs network. Only the UI and query
+# API are on the host, at localhost:8116.
+# Pinned to 2.20.0: from 2.21.0 Jaeger removed the v1 HTTP API (/api/traces/<id>).
+name: labs-shared
+
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    command: ["--config", "/etc/jaeger/config.yaml"]
+    volumes:
+      - ./jaeger.yaml:/etc/jaeger/config.yaml:ro
+    ports:
+      - "127.0.0.1:8116:16686"
+    mem_limit: 256m
+    labels:
+      lab: shared
+    networks: [labs]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:13133/status"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+
+networks:
+  labs:
+    name: labs

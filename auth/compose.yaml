@@ -1,0 +1,179 @@
+# Lab 1 (auth): Keycloak, Postgres, the .NET services (src/) and the scenario service that plays the client.
+# Secrets come from .env (git-ignored, made by make-env.sh). Without it `up` fails. Keycloak and Postgres read it
+# whole; each .NET service gets only the secrets it needs, by name: its database password; Approvals also its two
+# client secrets, the BFF its client secret. The scenario plays every user and client, so it gets their passwords and
+# secrets (and Postgres's, for reset).
+name: lab-auth
+
+# What every .NET service shares. The aspnet image has no curl: bash's /dev/tcp asks the service's own /health.
+x-dotnet: &dotnet
+  labels:
+    lab: auth
+  networks: [labs, default]
+  healthcheck:
+    test:
+      - CMD
+      - bash
+      - -c
+      - >-
+        exec 3<>/dev/tcp/127.0.0.1/8080 &&
+        printf 'GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+        head -1 <&3 | grep -q ' 200 '
+    interval: 3s
+    timeout: 3s
+    retries: 20
+    start_period: 5s
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: ["start-dev", "--import-realm"]
+    env_file: .env
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_HOSTNAME: http://localhost:8117
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+      JAVA_OPTS_KC_HEAP: "-XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30 -Xms64m -Xmx320m"
+    volumes:
+      - ./keycloak/realm-lab.json:/opt/keycloak/data/import/realm-lab.json:ro
+    ports:
+      - "127.0.0.1:8117:8080"
+    mem_limit: 608m
+    labels:
+      lab: auth
+    networks: [labs]
+    # The image has no curl: bash's /dev/tcp asks /health/ready on the management port, then the realm itself.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"UP"' <&3 &&
+          exec 4<>/dev/tcp/127.0.0.1/8080 &&
+          printf 'GET /realms/lab HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&4 &&
+          head -1 <&4 | grep -q ' 200 '
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+
+  postgres:
+    image: postgres:17
+    env_file: .env
+    environment:
+      POSTGRES_DB: lab
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # Data lives in memory: every start is a fresh database.
+    tmpfs:
+      - /var/lib/postgresql/data:size=128m
+    mem_limit: 192m
+    labels:
+      lab: auth
+    networks: [labs]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lab"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  gateway:
+    <<: *dotnet
+    build: { context: src, dockerfile: Gateway/Dockerfile }
+    mem_limit: 96m
+    depends_on:
+      keycloak: { condition: service_healthy }
+      payments: { condition: service_healthy }
+      approvals: { condition: service_healthy }
+
+  payments:
+    <<: *dotnet
+    build: { context: src, dockerfile: Payments/Dockerfile }
+    environment:
+      DB_PASSWORD: ${PAYMENTS_DB_PASSWORD:?run make-env.sh}
+    mem_limit: 128m
+    depends_on:
+      keycloak: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+
+  approvals:
+    <<: *dotnet
+    build: { context: src, dockerfile: Approvals/Dockerfile }
+    environment:
+      DB_PASSWORD: ${APPROVALS_DB_PASSWORD:?run make-env.sh}
+      READER_SECRET: ${APPROVALS_READER_SECRET:?run make-env.sh}
+      SVC_SECRET: ${APPROVALS_SVC_SECRET:?run make-env.sh}
+    mem_limit: 160m
+    depends_on:
+      keycloak: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      payments: { condition: service_healthy }
+      ledger: { condition: service_healthy }
+
+  ledger:
+    <<: *dotnet
+    build: { context: src, dockerfile: Ledger/Dockerfile }
+    environment:
+      DB_PASSWORD: ${LEDGER_DB_PASSWORD:?run make-env.sh}
+    mem_limit: 128m
+    depends_on:
+      keycloak: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+
+  # Plays the client for each step on the page. The one lab port on the host, and only on 127.0.0.1: Ready (healthcheck) when Keycloak's realm and every service answer, so `up --wait` means usable.
+  scenario:
+    <<: *dotnet
+    build: { context: src, dockerfile: Scenario/Dockerfile }
+    environment:
+      SAM_PASSWORD: ${SAM_PASSWORD:?run make-env.sh}
+      PRIYA_PASSWORD: ${PRIYA_PASSWORD:?run make-env.sh}
+      ANA_PASSWORD: ${ANA_PASSWORD:?run make-env.sh}
+      SCENARIO_ADMIN_SECRET: ${SCENARIO_ADMIN_SECRET:?run make-env.sh}
+      APPROVALS_SVC_SECRET: ${APPROVALS_SVC_SECRET:?run make-env.sh}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run make-env.sh}
+      BFF_SECRET: ${BFF_SECRET:?run make-env.sh}
+    ports:
+      - "127.0.0.1:8118:8080"
+    mem_limit: 96m
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8080 &&
+          printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          head -1 <&3 | grep -q ' 200 '
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    depends_on:
+      keycloak: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      gateway: { condition: service_healthy }
+      payments: { condition: service_healthy }
+      approvals: { condition: service_healthy }
+      ledger: { condition: service_healthy }
+      bff: { condition: service_healthy }
+
+  # The backend-for-frontend: the browser's only door. It holds Priya's tokens; the browser gets a cookie.
+  # No host port: the scenario plays the browser on the lab network.
+  bff:
+    <<: *dotnet
+    build: { context: src, dockerfile: Bff/Dockerfile }
+    environment:
+      DB_PASSWORD: ${BFF_DB_PASSWORD:?run make-env.sh}
+      BFF_SECRET: ${BFF_SECRET:?run make-env.sh}
+    mem_limit: 96m
+    depends_on:
+      keycloak: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      gateway: { condition: service_healthy }
+
+networks:
+  labs:
+    external: true

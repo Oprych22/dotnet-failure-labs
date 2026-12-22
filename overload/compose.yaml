@@ -1,0 +1,96 @@
+# Lab 3 (overload): Toxiproxy between Payments and Fraud, the .NET services (src/) and the scenario service that plays
+# acme's client. No secrets and no database: nothing needs a .env. Calls go scenario -> gateway -> payments ->
+# toxiproxy -> fraud; the scenario also calls Toxiproxy's API (8474) to make Fraud slow or unreachable.
+name: lab-overload
+
+# What every .NET service shares. The aspnet image has no curl: bash's /dev/tcp asks the service's own /health.
+x-dotnet: &dotnet
+  labels:
+    lab: overload
+  networks: [labs, default]
+  healthcheck:
+    test:
+      - CMD
+      - bash
+      - -c
+      - >-
+        exec 3<>/dev/tcp/127.0.0.1/8080 &&
+        printf 'GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+        head -1 <&3 | grep -q ' 200 '
+    interval: 3s
+    timeout: 3s
+    retries: 20
+    start_period: 5s
+
+services:
+  # The network between Payments and Fraud. One proxy, `fraud`, listening on 8666 with upstream fraud:8080, from the
+  # config file. Its API (8474) has no host port. The image has no shell, wget or curl, but it has toxiproxy-cli:
+  # healthy once the API answers and the `fraud` proxy exists.
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config", "/config/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy/toxiproxy.json:/config/toxiproxy.json:ro
+    mem_limit: 32m
+    labels:
+      lab: overload
+    networks: [labs]
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "inspect", "fraud"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 2s
+
+  fraud:
+    <<: *dotnet
+    build: { context: src, dockerfile: Fraud/Dockerfile }
+    mem_limit: 96m
+
+  # Calls Fraud through Toxiproxy (Fraud:Url defaults to http://toxiproxy:8666).
+  payments:
+    <<: *dotnet
+    build: { context: src, dockerfile: Payments/Dockerfile }
+    mem_limit: 96m
+    depends_on:
+      toxiproxy: { condition: service_healthy }
+      fraud: { condition: service_healthy }
+
+  gateway:
+    <<: *dotnet
+    build: { context: src, dockerfile: Gateway/Dockerfile }
+    mem_limit: 96m
+    depends_on:
+      payments: { condition: service_healthy }
+
+  # Plays the client for each step on the page. The one lab port on the host, and only on 127.0.0.1.
+  # Ready (healthcheck) when every service answers and Toxiproxy has its proxy, so `up --wait` means
+  # usable.
+  scenario:
+    <<: *dotnet
+    build: { context: src, dockerfile: Scenario/Dockerfile }
+    ports:
+      - "127.0.0.1:8118:8080"
+    mem_limit: 96m
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8080 &&
+          printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          head -1 <&3 | grep -q ' 200 '
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    depends_on:
+      toxiproxy: { condition: service_healthy }
+      fraud: { condition: service_healthy }
+      payments: { condition: service_healthy }
+      gateway: { condition: service_healthy }
+
+networks:
+  labs:
+    external: true
